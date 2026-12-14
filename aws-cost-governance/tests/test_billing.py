@@ -282,6 +282,7 @@ def test_teams_card_shape():
     assert "Sunday 13 December 2026" in text and "DEMO DATA" in text
     assert "Production this month" in text and "Non-Production this month" in text and "of $150.00" in text
     assert "Today so far (14 Dec, incomplete)" in text
+    assert not any(e in text for e in ("🟢", "🟠", "🔴"))
     assert card["actions"][0]["url"] == "https://x.streamlit.app"
 
 

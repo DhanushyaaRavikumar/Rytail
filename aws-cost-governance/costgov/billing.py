@@ -488,8 +488,8 @@ def teams_card(s: DailySummary, budget_limit: float = 150.0, app_url: str = "") 
     for env in ("Production", "Non-Production"):
         v = s.mtd_by_environment[env]
         pct = v / budget_limit * 100 if budget_limit else 0
-        flag = "🔴 over" if pct >= 100 else ("🟠" if pct >= 80 else "🟢")
-        budget_lines.append({"title": f"{env} this month", "value": f"{m(v)} of {m(budget_limit)} ({pct:.0f}%) {flag}"})
+        flag = " - over budget" if pct >= 100 else (" - nearing limit" if pct >= 80 else "")
+        budget_lines.append({"title": f"{env} this month", "value": f"{m(v)} of {m(budget_limit)} ({pct:.0f}%){flag}"})
     body: list[dict] = [
         {"type": "TextBlock", "text": "Rytail AWS daily cost" + (" (DEMO DATA)" if s.demo else ""),
          "weight": "Bolder", "size": "Medium"},
