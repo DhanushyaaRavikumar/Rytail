@@ -36,7 +36,7 @@ metadata = sa.MetaData()
 users = sa.Table(
     "billing_users", metadata,
     sa.Column("username", sa.String(32), primary_key=True),
-    sa.Column("email", sa.String(254), nullable=False, unique=True),
+    sa.Column("email", sa.String(254), nullable=True, unique=True),   # optional (NULL = no e-mail)
     sa.Column("password_hash", sa.String(255)),            # NULL until the user sets one
     sa.Column("is_admin", sa.Boolean, nullable=False, default=False),
     sa.Column("failed_attempts", sa.Integer, nullable=False, default=0),
@@ -106,7 +106,7 @@ def normalise_db_url(url: str) -> str:
 @dataclass
 class User:
     username: str
-    email: str
+    email: str | None
     is_admin: bool
     has_password: bool
     last_login: float | None
@@ -141,16 +141,19 @@ class AuthStore:
             rows = conn.execute(sa.select(users).order_by(users.c.username)).mappings().all()
         return [self._user(r) for r in rows]
 
-    def create_user(self, username: str, email: str, is_admin: bool = False, password: str | None = None) -> User:
-        username, email = username.strip().lower(), email.strip().lower()
+    def create_user(self, username: str, email: str | None = None, is_admin: bool = False,
+                    password: str | None = None) -> User:
+        """E-mail is optional (needed only for e-mailed reset links and invitations)."""
+        username = (username or "").strip().lower()
+        email = (email or "").strip().lower() or None
         if not USERNAME_RE.match(username):
-            raise AuthError("Username: 3–32 characters, lower-case letters, numbers, dot, dash or underscore.")
-        if not EMAIL_RE.match(email):
-            raise AuthError("Enter a valid e-mail address.")
+            raise AuthError("Username: 3–32 characters, letters, numbers, dot, dash or underscore.")
+        if email and not EMAIL_RE.match(email):
+            raise AuthError("Enter a valid e-mail address, or leave it empty.")
         if password is not None:
             check_password_rules(password, username)
         with self.engine.begin() as conn:
-            if self._row(conn, username) or self._row(conn, email):
+            if self._row(conn, username) or (email and self._row(conn, email)):
                 raise AuthError("That username or e-mail is already in use.")
             conn.execute(users.insert().values(
                 username=username, email=email, is_admin=is_admin, failed_attempts=0, created_at=time.time(),
@@ -170,11 +173,11 @@ class AuthStore:
         with self.engine.connect() as conn:
             return int(conn.execute(sa.select(sa.func.count()).select_from(users).where(users.c.is_admin)).scalar_one())
 
-    def ensure_admin(self, username: str, email: str, password: str | None = None) -> bool:
+    def ensure_admin(self, username: str, email: str | None = None, password: str | None = None) -> bool:
         """First start: create the admin from secrets. With `password` (no-e-mail setup) the admin can sign in
         straight away; without it they use 'Forgot password'. An existing admin who still has no password gets
         `password` too. Returns True if anything changed."""
-        if not (username and email):
+        if not username:
             return False
         if self.user_count() == 0:
             self.create_user(username, email, is_admin=True, password=password or None)
@@ -325,7 +328,7 @@ def request_reset(store: AuthStore, smtp: SmtpConfig | None, login: str, app_url
     if smtp is None or not app_url:      # checked first, so the reply never depends on the account existing
         raise AuthError("Password reset e-mail is not set up yet. Ask your administrator.")
     user = store.get_user(login)
-    if not user:
+    if not user or not user.email:          # no account / no e-mail on file: same silent answer
         return
     raw = store.create_token(user.username, "reset")
     subject, text, html = link_email("reset", user.username, f"{app_url.rstrip('/')}/?reset={raw}")
@@ -336,6 +339,8 @@ def invite_user(store: AuthStore, smtp: SmtpConfig | None, username: str, email:
                 app_url: str) -> User:
     if smtp is None or not app_url:
         raise AuthError("Set up [smtp] and app_url in secrets first: new users get their password link by e-mail.")
+    if not (email or "").strip():
+        raise AuthError("An e-mail address is needed to send the invitation.")
     user = store.create_user(username, email, is_admin=is_admin)
     raw = store.create_token(user.username, "invite")
     subject, text, html = link_email("invite", user.username, f"{app_url.rstrip('/')}/?reset={raw}")

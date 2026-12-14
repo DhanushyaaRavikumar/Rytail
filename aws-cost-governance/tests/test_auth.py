@@ -134,3 +134,15 @@ def test_send_email_error_hides_password(monkeypatch):
 def test_postgres_url_normalised():
     assert au.normalise_db_url("postgres://u:p@h/db") == "postgresql://u:p@h/db"
     assert au.normalise_db_url("postgresql://u:p@h/db") == "postgresql://u:p@h/db"
+
+
+def test_users_without_email(tmp_path):
+    s = au.AuthStore(f"sqlite:///{(tmp_path / 'ne.db').as_posix()}")
+    assert s.ensure_admin("Admin", None, "Purple-river-123")
+    s.create_user("bob", None, password="Green-mango-456")
+    s.create_user("carol", "", password="Green-mango-789")          # two users without e-mail
+    assert s.authenticate("ADMIN", "Purple-river-123").username == "admin"
+    assert s.get_user("bob").email is None
+    au.request_reset(s, SMTP, "bob", "https://app")                 # no e-mail: silent, no error
+    with pytest.raises(au.AuthError, match="e-mail address is needed"):
+        au.invite_user(s, SMTP, "dave", "", False, "https://app")

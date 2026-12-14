@@ -564,3 +564,18 @@ def test_ensure_admin_password_does_not_overwrite_a_changed_password(tmp_path):
     s.change_password("boss", "First-pass-123", "Changed-pass-456")
     assert s.ensure_admin("boss", "boss@example.com", "First-pass-123") is False
     assert s.authenticate("boss", "Changed-pass-456").username == "boss"
+
+
+def test_admin_without_email_signs_in_with_username_only(tmp_path):
+    url = f"sqlite:///{(tmp_path / 'noemail2.db').as_posix()}"
+    at = AppTest.from_file(APP)
+    at.secrets["auth"] = {"admin_username": "Admin", "admin_password": "Purple-river-123", "database_url": url}
+    at = _sign_in(_run(at), "Admin", "Purple-river-123")
+    assert "Overall cost" in _text(at) and "Signed in as <b>admin</b>" in _text(at)
+    at.button(key="nav_users").click()
+    at = _run(at)
+    at.text_input[0].input("sivaram")
+    at.text_input[2].input("Temp-pass-4567")          # e-mail left empty
+    next(bt for bt in at.button if bt.label == "Create user").click()
+    at = _run(at)
+    assert at.success and "Created sivaram" in at.success[0].value

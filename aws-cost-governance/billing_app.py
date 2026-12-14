@@ -196,7 +196,7 @@ def login_page(store: au.AuthStore, secrets: dict) -> None:
                 st.rerun()
             return
         with st.form("login_form", border=True):
-            user = st.text_input("Username or e-mail", key="login_user", autocomplete="username")
+            user = st.text_input("Username", key="login_user", autocomplete="username")
             pw = st.text_input("Password", type="password", key="login_pw", autocomplete="current-password")
             ok = st.form_submit_button("Sign in", type="primary", width="stretch")
         if ok:
@@ -258,12 +258,12 @@ def require_login(secrets: dict) -> tuple[au.User | None, au.AuthStore | None]:
     if not cfg and not aws_on:
         return None, None
     if not cfg:
-        st.error("Add an [auth] section (admin_username, admin_email, database_url) to the app's secrets "
+        st.error("Add an [auth] section (admin_username, admin_password) to the app's secrets "
                  "to turn on the login page. Costs are hidden until then.")
         st.stop()
     try:
         store = get_store(url)
-        store.ensure_admin(str(cfg.get("admin_username", "")), str(cfg.get("admin_email", "")),
+        store.ensure_admin(str(cfg.get("admin_username", "")), str(cfg.get("admin_email") or "") or None,
                            str(cfg.get("admin_password") or "") or None)
     except au.AuthError as exc:
         st.error(f"Admin account in secrets is invalid: {exc}")
@@ -677,7 +677,8 @@ def budget_section(ds: b.Dataset) -> None:
 def page_account(user: au.User, store: au.AuthStore) -> None:
     with st.container(border=True):
         card_header("My account")
-        st.markdown(f"Username **{user.username}** · e-mail **{user.email}**" + (" · administrator" if user.is_admin else ""))
+        st.markdown(f"Username **{user.username}**" + (f" · e-mail **{user.email}**" if user.email else "")
+                    + (" · administrator" if user.is_admin else ""))
     with st.container(border=True):
         card_header("Change password", f"At least {au.MIN_PASSWORD} characters, mixing letters with numbers or symbols")
         with st.form("change_pw", clear_on_submit=True, border=False):
@@ -705,7 +706,7 @@ def page_users(user: au.User, store: au.AuthStore, secrets: dict) -> None:
     with st.container(border=True):
         card_header("Users", f"{len(people)} account{'s' if len(people) != 1 else ''}")
         st.dataframe(pd.DataFrame([{
-            "Username": u.username, "E-mail": u.email, "Role": "Admin" if u.is_admin else "Viewer",
+            "Username": u.username, "E-mail": u.email or "–", "Role": "Admin" if u.is_admin else "Viewer",
             "Password set": "Yes" if u.has_password else "Not yet",
             "Last sign-in": datetime.fromtimestamp(u.last_login, timezone.utc).strftime("%d %b %Y %H:%M UTC")
             if u.last_login else "Never"} for u in people]), hide_index=True, width="stretch")
@@ -719,7 +720,7 @@ def page_users(user: au.User, store: au.AuthStore, secrets: dict) -> None:
         with st.form("invite", clear_on_submit=True, border=False):
             c1, c2, c3, c4 = st.columns([1, 1.4, 1.2, 0.5], vertical_alignment="bottom")
             name = c1.text_input("Username")
-            email = c2.text_input("E-mail")
+            email = c2.text_input("E-mail" if email_on else "E-mail (optional)")
             temp = None if email_on else c3.text_input("Temporary password", type="password",
                                                        autocomplete="new-password")
             admin = c4.checkbox("Admin")
