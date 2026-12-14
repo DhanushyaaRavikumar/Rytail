@@ -6,11 +6,19 @@ name: Daily Teams cost report
 
 on:
   schedule:
-    - cron: "30 13 * * *"     # 13:30 UTC = 19:00 IST. GitHub may start it a few minutes late.
-  workflow_dispatch: {}        # "Run workflow" button for a manual test
+    - cron: "30 13 * * *"     # 13:30 UTC = 19:00 IST. GitHub may start it late or skip it.
+    - cron: "30 14 * * *"     # 14:30 UTC = 20:00 IST backup: posts only if 19:00 didn't.
+  workflow_dispatch: {}        # "Run workflow" button for a manual test (always posts)
 
 permissions:
   contents: read
+  actions: read                # to see whether today's report was already posted
+
+# Never run two reports at once: a late 19:00 run and the 20:00 backup queue one after the other,
+# and the second one sees the first succeeded and skips.
+concurrency:
+  group: daily-teams-report
+  cancel-in-progress: false
 
 jobs:
   report:
@@ -20,12 +28,30 @@ jobs:
       run:
         working-directory: aws-cost-governance
     steps:
+      - name: Already posted today?
+        id: check
+        if: github.event_name == 'schedule'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          since="$(date -u +%Y-%m-%d)T13:00:00Z"
+          n=$(gh api "repos/${{ github.repository }}/actions/workflows/daily-teams-report.yml/runs?status=success&created=>=$since" --jq '.total_count')
+          echo "Successful runs since $since: $n"
+          if [ "$n" -gt 0 ]; then
+            echo "Today's report was already posted - skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        if: steps.check.outputs.skip != 'true'
       - uses: actions/setup-python@v5
+        if: steps.check.outputs.skip != 'true'
         with:
           python-version: "3.12"
       - run: pip install "boto3>=1.34" "pandas>=2.0"
+        if: steps.check.outputs.skip != 'true'
       - name: Post to Teams
+        if: steps.check.outputs.skip != 'true'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
