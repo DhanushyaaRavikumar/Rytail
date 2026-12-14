@@ -12,6 +12,7 @@ instead of from the local SQLite history.
 from __future__ import annotations
 
 import random
+import re
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Callable, Iterable
@@ -361,7 +362,10 @@ def environment_of(account: str, account_id: str = "", production_ids: Iterable[
     ids = {str(i).strip() for i in production_ids if str(i).strip()}
     if ids:
         return "Production" if str(account_id) in ids else "Non-Production"
-    words = {w for w in "".join(c.lower() if c.isalnum() else " " for c in str(account)).split()}
+    name = str(account).lower()
+    if re.search(r"non[\s_-]*(prod|production|prd)\b", name):      # "Non-Production", "nonprod", "non_prd"
+        return "Non-Production"
+    words = {w for w in "".join(c if c.isalnum() else " " for c in name).split()}
     return "Production" if words & set(PROD_WORDS) else "Non-Production"
 
 

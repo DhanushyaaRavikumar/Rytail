@@ -209,6 +209,8 @@ def test_by_dimension_sorted():
     ("Rytail Production", "1", [], "Production"), ("rytail-prod", "1", [], "Production"),
     ("Rytail-PRD", "1", [], "Production"), ("Rytail-Dev", "1", [], "Non-Production"),
     ("Productivity-Tools", "1", [], "Non-Production"),  # whole words only
+    ("Rytail Non-Production", "1", [], "Non-Production"), ("rytail-nonprod", "1", [], "Non-Production"),
+    ("Rytail Security", "1", [], "Non-Production"), ("RYTAIL SOLUTIONS PRIVATE LIMITED", "1", [], "Non-Production"),
     ("Anything", "123", ["123"], "Production"), ("Rytail Production", "9", ["123"], "Non-Production"),
 ])
 def test_environment_of(name, acct_id, ids, expected):
