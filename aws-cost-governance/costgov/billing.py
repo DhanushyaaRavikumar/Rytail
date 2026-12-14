@@ -450,6 +450,7 @@ class DailySummary:
     top_services: list[tuple[str, float]]
     currency: str
     demo: bool
+    today_so_far: float | None = None     # partial: Cost Explorer is still filling in today
 
 
 def daily_summary(ds: Dataset, production_ids: Iterable[str] = (), report_day: date | None = None) -> DailySummary:
@@ -469,6 +470,7 @@ def daily_summary(ds: Dataset, production_ids: Iterable[str] = (), report_day: d
         mtd_by_environment={e: float(mtd.loc[mtd["environment"] == e, "amount"].sum()) for e in envs},
         top_services=[(r.service, float(r.amount)) for r in top.itertuples()],
         currency=ds.currency, demo=ds.demo,
+        today_so_far=float(d.loc[d["period"] == pd.Timestamp(ds.today), "amount"].sum()) if day < ds.today else None,
     )
 
 
@@ -496,6 +498,9 @@ def teams_card(s: DailySummary, budget_limit: float = 150.0, app_url: str = "") 
     ]
     if change:
         body.append({"type": "TextBlock", "text": change, "isSubtle": True, "spacing": "None"})
+    if s.today_so_far is not None:
+        body.append({"type": "TextBlock", "spacing": "Small", "wrap": True,
+                     "text": f"Today so far ({s.day + timedelta(days=1):%d %b}, incomplete): {m(s.today_so_far)}"})
     body += [{"type": "FactSet", "facts": facts}, {"type": "FactSet", "facts": budget_lines, "separator": True}]
     if s.top_services:
         body.append({"type": "TextBlock", "text": "Top services", "weight": "Bolder", "separator": True})
