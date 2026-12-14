@@ -11,7 +11,6 @@ instead of from the local SQLite history.
 """
 from __future__ import annotations
 
-import io
 import random
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -131,11 +130,11 @@ DEMO_SERVICES = {
     "Amazon CloudFront": 0.05, "AWS Lambda": 0.03, "Amazon CloudWatch": 0.03,
     "Amazon OpenSearch Service": 0.04, "Amazon ElastiCache": 0.04, "EC2 - Other": 0.04,
 }
-GST_RATE = 0.18
+TAX_RATE = 0.18
 
 
 def demo_daily(today: date, days: int = 420, seed: int = 7) -> pd.DataFrame:
-    """Synthetic INR daily costs (clearly labelled demo in the UI)."""
+    """Synthetic USD daily costs (clearly labelled demo in the UI)."""
     rng = random.Random(seed)
     start = today - timedelta(days=days - 1)
     rows = []
@@ -147,10 +146,10 @@ def demo_daily(today: date, days: int = 420, seed: int = 7) -> pd.DataFrame:
         for acct, (name, w) in DEMO_ACCOUNTS.items():
             subtotal = 0.0
             for svc, sw in DEMO_SERVICES.items():
-                amt = round(4200 * w * sw * growth * weekday * spike * rng.uniform(0.85, 1.15), 2)
+                amt = round(5 * w * sw * growth * weekday * spike * rng.uniform(0.85, 1.15), 2)
                 subtotal += amt
-                rows.append((d, acct, name, svc, amt, "INR"))
-            rows.append((d, acct, name, TAX_SERVICE, round(subtotal * GST_RATE, 2), "INR"))
+                rows.append((d, acct, name, svc, amt, "USD"))
+            rows.append((d, acct, name, TAX_SERVICE, round(subtotal * TAX_RATE, 2), "USD"))
     df = pd.DataFrame(rows, columns=COLUMNS)
     df["period"] = pd.to_datetime(df["period"])
     return df
@@ -172,6 +171,8 @@ class Dataset:
     currency: str
     today: date
     loaded_at: str = ""          # UTC time the data was read (set by the app)
+    budgets: list[dict] | None = None   # AWS Budgets (None = could not be read)
+    budget_note: str = ""
 
     @property
     def daily_min(self) -> date | None:
@@ -196,29 +197,31 @@ def apply_names(df: pd.DataFrame, names: dict[str, str]) -> pd.DataFrame:
     return df
 
 
-def load_dataset(today: date, ce: Any | None, months: int = 12, days: int = 90, inr_rate: float | None = None,
-                 names: dict[str, str] | None = None) -> Dataset:
-    """Live data when a client is given, otherwise demo data. `inr_rate` converts USD → INR.
-    `names` (account id → project name) overrides the names AWS returns."""
+def load_dataset(today: date, ce: Any | None, months: int = 12, days: int = 90,
+                 names: dict[str, str] | None = None, budgets_reader: Callable[[], list[dict]] | None = None) -> Dataset:
+    """Live data when a Cost Explorer client is given, otherwise demo data.
+    `names` (account id -> project name) overrides the names AWS returns.
+    `budgets_reader` returns AWS Budgets rows; a BillingError from it becomes a note, not a failure."""
     if ce is None:
         daily_all = demo_daily(today)
         mstart, _ = monthly_window(today, months)
         monthly = to_monthly(daily_all[daily_all["period"] >= pd.Timestamp(mstart)])
         dstart, _ = daily_window(today, days)
         daily = daily_all[daily_all["period"] >= pd.Timestamp(dstart)].reset_index(drop=True)
-        return Dataset(monthly, daily, True, "INR", today)
+        return Dataset(monthly, daily, True, "USD", today, budgets=demo_budgets(daily, today))
     monthly = fetch_costs(ce, *monthly_window(today, months), "MONTHLY")
     daily = fetch_costs(ce, *daily_window(today, days), "DAILY")
     for df in (monthly, daily):
         apply_names(df, names or {})
     currencies = set(monthly["currency"]) | set(daily["currency"])
-    currency = currencies.pop() if len(currencies) == 1 else ("INR" if not currencies else "MIXED")
-    if inr_rate and currency == "USD":
-        for df in (monthly, daily):
-            df["amount"] = df["amount"] * inr_rate
-            df["currency"] = "INR"
-        currency = "INR"
-    return Dataset(monthly, daily, False, currency, today)
+    currency = currencies.pop() if len(currencies) == 1 else ("USD" if not currencies else "MIXED")
+    budgets, note = None, ""
+    if budgets_reader is not None:
+        try:
+            budgets = budgets_reader()
+        except BillingError as exc:
+            note = str(exc)
+    return Dataset(monthly, daily, False, currency, today, budgets=budgets, budget_note=note)
 
 
 # ----------------------------------------------------------------------------- filters & KPIs
@@ -315,7 +318,7 @@ def _indian_group(int_part: str) -> str:
     return ",".join(groups) + "," + tail
 
 
-def format_money(amount: float | None, currency: str = "INR", decimals: int = 2) -> str:
+def format_money(amount: float | None, currency: str = "USD", decimals: int = 2) -> str:
     """₹8,33,670.62 for INR (Indian grouping); $1,234.50 otherwise."""
     if amount is None or pd.isna(amount):
         return "–"
@@ -328,7 +331,7 @@ def format_money(amount: float | None, currency: str = "INR", decimals: int = 2)
     return f"{sign}{sym}{text}" if sym else f"{sign}{text} {currency}"
 
 
-def format_compact(amount: float, currency: str = "INR") -> str:
+def format_compact(amount: float, currency: str = "USD") -> str:
     """Short labels for charts: 2.1L / 3.4Cr for INR, 12.5k / 1.2M otherwise."""
     a = abs(amount)
     if currency == "INR":
@@ -338,40 +341,186 @@ def format_compact(amount: float, currency: str = "INR") -> str:
     for size, suffix in steps:
         if a >= size:
             return f"{amount / size:.1f}".rstrip("0").rstrip(".") + suffix
+    if a < 10:
+        return (f"{amount:.2f}".rstrip("0").rstrip(".") or "0") if a else "0"
     return f"{amount:.0f}"
 
 
 # ----------------------------------------------------------------------------- export
-def excel_report(ds: Dataset, f: Filters, title: str = "Rytail AWS Billing") -> bytes:
-    df = scoped(ds, f)
-    overall, net, tax = split_tax(df)
-    growth = mom_growth(apply_filters(ds.monthly, Filters(f.account, f.service), use_dates=False), ds.today)
-    summary = pd.DataFrame(
-        [
-            ("Report", title + (" (DEMO DATA - not real costs)" if ds.demo else "")),
-            ("Currency", ds.currency),
-            ("Project", f.account or "All projects"), ("Service", f.service or "All services"),
-            ("Year", f.year or "All"), ("Month", f.month or "All"),
-            ("Dates", f"{f.date_range[0]} to {f.date_range[1]}" if f.date_range else "All"),
-            ("Overall cost (incl. tax)", round(overall, 2)), ("Net cost (before tax)", round(net, 2)),
-            ("Tax", round(tax, 2)),
-            ("MoM growth " + growth.label, None if growth.change is None else round(growth.change, 2)),
-        ],
-        columns=["Item", "Value"],
-    )
-    monthly = monthly_totals(df).rename("amount").reset_index()
-    monthly["period"] = monthly["period"].astype(str)
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        summary.to_excel(xw, sheet_name="Summary", index=False)
-        monthly.to_excel(xw, sheet_name="Monthly", index=False)
-        by_dimension(df, "account").to_excel(xw, sheet_name="By project", index=False)
-        by_dimension(df, "service").to_excel(xw, sheet_name="By service", index=False)
-        d = apply_filters(ds.daily, f, use_dates=True).copy()
-        d["period"] = d["period"].dt.date
-        d.to_excel(xw, sheet_name="Daily detail", index=False)
-    return buf.getvalue()
-
-
 def options(values: Iterable[Any], key: Callable[[Any], Any] | None = None) -> list:
     return sorted({v for v in values if v is not None and v == v}, key=key)
+
+
+# ----------------------------------------------------------------------------- environments
+PROD_WORDS = ("prod", "production", "prd")
+
+
+def environment_of(account: str, account_id: str = "", production_ids: Iterable[str] = ()) -> str:
+    """'Production' if the account id is listed in production_ids, or (when no list is given)
+    the account name contains a whole word prod / production / prd. Otherwise 'Non-Production'."""
+    ids = {str(i).strip() for i in production_ids if str(i).strip()}
+    if ids:
+        return "Production" if str(account_id) in ids else "Non-Production"
+    words = {w for w in "".join(c.lower() if c.isalnum() else " " for c in str(account)).split()}
+    return "Production" if words & set(PROD_WORDS) else "Non-Production"
+
+
+def add_environment(df: pd.DataFrame, production_ids: Iterable[str] = ()) -> pd.DataFrame:
+    ids = list(production_ids)
+    out = df.copy()
+    out["environment"] = [environment_of(a, i, ids) for a, i in zip(out["account"], out["account_id"])]
+    return out
+
+
+# ----------------------------------------------------------------------------- AWS Budgets
+def fetch_budgets(budgets_client: Any, account_id: str) -> list[dict]:
+    """COST budgets with limit, actual and forecast (budgets:ViewBudget, free API)."""
+    rows: list[dict] = []
+    token = None
+    try:
+        while True:
+            kw: dict[str, Any] = {"AccountId": account_id, "MaxResults": 100}
+            if token:
+                kw["NextToken"] = token
+            resp = budgets_client.describe_budgets(**kw)
+            for bud in resp.get("Budgets", []):
+                if bud.get("BudgetType") != "COST":
+                    continue
+                spend = bud.get("CalculatedSpend") or {}
+                limit = float((bud.get("BudgetLimit") or {}).get("Amount") or 0)
+                actual = float((spend.get("ActualSpend") or {}).get("Amount") or 0)
+                fc = spend.get("ForecastedSpend")
+                rows.append({
+                    "name": bud.get("BudgetName", ""), "limit": limit, "actual": actual,
+                    "forecast": float(fc["Amount"]) if fc else None,
+                    "unit": (bud.get("BudgetLimit") or {}).get("Unit", "USD"),
+                    "period": bud.get("TimeUnit", "MONTHLY"),
+                })
+            token = resp.get("NextToken")
+            if not token:
+                break
+    except Exception as exc:
+        code = exc.response.get("Error", {}).get("Code", "") if hasattr(exc, "response") else ""
+        if code in ("AccessDeniedException", "AccessDenied"):
+            raise BillingError("Budgets could not be read: the IAM user needs budgets:ViewBudget.") from None
+        raise BillingError(_readable(exc).replace("Cost Explorer", "AWS Budgets")) from None
+    return sorted(rows, key=lambda r: r["name"].lower())
+
+
+def budget_status(row: dict) -> tuple[str, str]:
+    """(level, text) - level is ok / warning / critical."""
+    limit, actual, fc = row["limit"], row["actual"], row.get("forecast")
+    if limit <= 0:
+        return "ok", "No limit"
+    pct = actual / limit * 100
+    if pct >= 100:
+        return "critical", f"Over budget ({pct:.0f}%)"
+    if pct >= 80:
+        return "warning", f"{pct:.0f}% used"
+    if fc is not None and fc > limit:
+        return "warning", f"Forecast over ({fc / limit * 100:.0f}%)"
+    return "ok", f"{pct:.0f}% used"
+
+
+def demo_budgets(daily: pd.DataFrame, today: date, limit: float = 150.0) -> list[dict]:
+    mtd = daily[daily["period"] >= pd.Timestamp(month_start(today))]
+    env = add_environment(mtd).groupby("environment")["amount"].sum()
+    days_in_month = (add_months(month_start(today), 1) - month_start(today)).days
+    out = []
+    for name in ("Production", "Non-Production"):
+        actual = float(env.get(name, 0.0))
+        out.append({"name": name, "limit": limit, "actual": round(actual, 2),
+                    "forecast": round(actual / today.day * days_in_month, 2), "unit": "USD", "period": "MONTHLY"})
+    return out
+
+
+# ----------------------------------------------------------------------------- daily summary (Teams)
+@dataclass
+class DailySummary:
+    day: date                     # the reported (latest complete UTC) day
+    total: float
+    previous: float | None        # the day before
+    mtd: float
+    by_environment: dict[str, float]      # that day
+    mtd_by_environment: dict[str, float]
+    top_services: list[tuple[str, float]]
+    currency: str
+    demo: bool
+
+
+def daily_summary(ds: Dataset, production_ids: Iterable[str] = (), report_day: date | None = None) -> DailySummary:
+    """Summary of the latest COMPLETE UTC day (yesterday): today's Cost Explorer data is still partial."""
+    day = report_day or (ds.today - timedelta(days=1))
+    d = add_environment(ds.daily, production_ids)
+    on_day = d[d["period"] == pd.Timestamp(day)]
+    prev = d[d["period"] == pd.Timestamp(day - timedelta(days=1))]
+    mtd = d[(d["period"] >= pd.Timestamp(month_start(day))) & (d["period"] <= pd.Timestamp(day))]
+    envs = ("Production", "Non-Production")
+    top = by_dimension(on_day[on_day["service"] != TAX_SERVICE], "service").head(5)
+    return DailySummary(
+        day=day, total=float(on_day["amount"].sum()),
+        previous=float(prev["amount"].sum()) if not prev.empty else None,
+        mtd=float(mtd["amount"].sum()),
+        by_environment={e: float(on_day.loc[on_day["environment"] == e, "amount"].sum()) for e in envs},
+        mtd_by_environment={e: float(mtd.loc[mtd["environment"] == e, "amount"].sum()) for e in envs},
+        top_services=[(r.service, float(r.amount)) for r in top.itertuples()],
+        currency=ds.currency, demo=ds.demo,
+    )
+
+
+def teams_card(s: DailySummary, budget_limit: float = 150.0, app_url: str = "") -> dict:
+    """Microsoft Teams message (Adaptive Card) for a Workflows / incoming-webhook URL."""
+    m = lambda v: format_money(v, s.currency)  # noqa: E731
+    change = ""
+    if s.previous:
+        pct = (s.total - s.previous) / s.previous * 100
+        change = f"{'▲' if pct >= 0 else '▼'} {abs(pct):.1f}% vs {s.day - timedelta(days=1):%d %b} ({m(s.previous)})"
+    facts = [{"title": "Production", "value": m(s.by_environment["Production"])},
+             {"title": "Non-Production", "value": m(s.by_environment["Non-Production"])},
+             {"title": "Month to date", "value": m(s.mtd)}]
+    budget_lines = []
+    for env in ("Production", "Non-Production"):
+        v = s.mtd_by_environment[env]
+        pct = v / budget_limit * 100 if budget_limit else 0
+        flag = "🔴 over" if pct >= 100 else ("🟠" if pct >= 80 else "🟢")
+        budget_lines.append({"title": f"{env} this month", "value": f"{m(v)} of {m(budget_limit)} ({pct:.0f}%) {flag}"})
+    body: list[dict] = [
+        {"type": "TextBlock", "text": "Rytail AWS daily cost" + (" (DEMO DATA)" if s.demo else ""),
+         "weight": "Bolder", "size": "Medium"},
+        {"type": "TextBlock", "text": f"{s.day:%A %d %B %Y} (UTC, full day)", "isSubtle": True, "spacing": "None"},
+        {"type": "TextBlock", "text": m(s.total), "size": "ExtraLarge", "weight": "Bolder", "spacing": "Small"},
+    ]
+    if change:
+        body.append({"type": "TextBlock", "text": change, "isSubtle": True, "spacing": "None"})
+    body += [{"type": "FactSet", "facts": facts}, {"type": "FactSet", "facts": budget_lines, "separator": True}]
+    if s.top_services:
+        body.append({"type": "TextBlock", "text": "Top services", "weight": "Bolder", "separator": True})
+        body.append({"type": "FactSet", "facts": [{"title": n, "value": m(v)} for n, v in s.top_services]})
+    body.append({"type": "TextBlock", "wrap": True, "isSubtle": True, "size": "Small",
+                 "text": "Source: AWS Cost Explorer (UnblendedCost, credits/refunds excluded). Today's costs are "
+                         "still incomplete, so this reports yesterday."})
+    card: dict = {"$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard",
+                  "version": "1.4", "body": body}
+    if app_url:
+        card["actions"] = [{"type": "Action.OpenUrl", "title": "Open dashboard", "url": app_url}]
+    return {"type": "message", "attachments": [
+        {"contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None, "content": card}]}
+
+
+def post_to_teams(webhook_url: str, payload: dict, timeout: int = 20) -> None:
+    import json
+    import urllib.request
+
+    if not webhook_url.startswith("https://"):
+        raise BillingError("The Teams webhook URL must start with https://")
+    req = urllib.request.Request(webhook_url, data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (https enforced above)
+            if resp.status >= 300:
+                raise BillingError(f"Teams rejected the message (HTTP {resp.status}).")
+    except BillingError:
+        raise
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        raise BillingError(f"Could not post to Teams ({'HTTP ' + str(code) if code else type(exc).__name__}).") from None

@@ -107,11 +107,21 @@ def test_fetch_errors_are_readable_and_never_echo_aws_message(code, needle):
     assert "AKIA" not in str(e.value)
 
 
-def test_load_dataset_live_with_name_override_and_usd_conversion():
-    ds = b.load_dataset(TODAY, FakeCE(unit="USD"), inr_rate=80.0, names={"222": "Rytail Analytics"})
-    assert not ds.demo and ds.currency == "INR"
-    assert ds.monthly["amount"].sum() == pytest.approx(2100 * 80)
+def test_load_dataset_live_with_names_and_budgets():
+    ds = b.load_dataset(TODAY, FakeCE(unit="USD"), names={"222": "Rytail Analytics"},
+                        budgets_reader=lambda: [{"name": "Production", "limit": 150.0, "actual": 10.0,
+                                                 "forecast": 20.0, "unit": "USD", "period": "MONTHLY"}])
+    assert not ds.demo and ds.currency == "USD"
+    assert ds.monthly["amount"].sum() == pytest.approx(2100)
     assert "Rytail Analytics" in set(ds.monthly["account"]) and "Rytail-Prod" in set(ds.daily["account"])
+    assert ds.budgets[0]["name"] == "Production"
+
+
+def test_budget_reader_error_becomes_note():
+    def boom():
+        raise b.BillingError("Budgets could not be read: the IAM user needs budgets:ViewBudget.")
+    ds = b.load_dataset(TODAY, FakeCE(), budgets_reader=boom)
+    assert ds.budgets is None and "budgets:ViewBudget" in ds.budget_note
 
 
 def test_load_dataset_usd_without_rate_stays_usd():
@@ -143,7 +153,7 @@ def test_windows():
 
 def test_demo_dataset_shape():
     ds = b.load_dataset(TODAY, None)
-    assert ds.demo and ds.currency == "INR"
+    assert ds.demo and ds.currency == "USD"
     months = ds.monthly["period"].dt.to_period("M").unique()
     assert len(months) == 12 and months.max() == pd.Period("2026-12", "M")
     assert ds.monthly["account"].nunique() == 6
@@ -195,14 +205,114 @@ def test_by_dimension_sorted():
     assert list(out["account"]) == ["b", "a"] and list(out["amount"]) == [5.0, 3.0]
 
 
-def test_excel_report_sheets_and_demo_label():
+@pytest.mark.parametrize("name,acct_id,ids,expected", [
+    ("Rytail Production", "1", [], "Production"), ("rytail-prod", "1", [], "Production"),
+    ("Rytail-PRD", "1", [], "Production"), ("Rytail-Dev", "1", [], "Non-Production"),
+    ("Productivity-Tools", "1", [], "Non-Production"),  # whole words only
+    ("Anything", "123", ["123"], "Production"), ("Rytail Production", "9", ["123"], "Non-Production"),
+])
+def test_environment_of(name, acct_id, ids, expected):
+    assert b.environment_of(name, acct_id, ids) == expected
+
+
+class FakeBudgets:
+    def __init__(self, error=None):
+        self.error = error
+        self.calls = []
+
+    def describe_budgets(self, **kw):
+        self.calls.append(kw)
+        if self.error:
+            from botocore.exceptions import ClientError
+            raise ClientError({"Error": {"Code": self.error, "Message": "x"}}, "DescribeBudgets")
+        if "NextToken" not in kw:
+            return {"Budgets": [
+                {"BudgetName": "Production", "BudgetType": "COST", "TimeUnit": "MONTHLY",
+                 "BudgetLimit": {"Amount": "150", "Unit": "USD"},
+                 "CalculatedSpend": {"ActualSpend": {"Amount": "160.5", "Unit": "USD"},
+                                     "ForecastedSpend": {"Amount": "300", "Unit": "USD"}}},
+                {"BudgetName": "RI coverage", "BudgetType": "RI_COVERAGE"}], "NextToken": "n"}
+        return {"Budgets": [{"BudgetName": "Non-Production", "BudgetType": "COST", "TimeUnit": "MONTHLY",
+                             "BudgetLimit": {"Amount": "150", "Unit": "USD"},
+                             "CalculatedSpend": {"ActualSpend": {"Amount": "40", "Unit": "USD"}}}]}
+
+
+def test_fetch_budgets_pages_and_keeps_cost_budgets():
+    fb = FakeBudgets()
+    rows = b.fetch_budgets(fb, "123456789012")
+    assert [r["name"] for r in rows] == ["Non-Production", "Production"]
+    assert fb.calls[0]["AccountId"] == "123456789012" and fb.calls[1]["NextToken"] == "n"
+    prod = rows[1]
+    assert prod["limit"] == 150 and prod["actual"] == 160.5 and prod["forecast"] == 300
+    assert rows[0]["forecast"] is None
+
+
+def test_fetch_budgets_denied():
+    with pytest.raises(b.BillingError, match="budgets:ViewBudget"):
+        b.fetch_budgets(FakeBudgets("AccessDeniedException"), "1")
+
+
+@pytest.mark.parametrize("actual,forecast,level", [(160, None, "critical"), (130, 140, "warning"),
+                                                    (50, 200, "warning"), (50, 100, "ok")])
+def test_budget_status(actual, forecast, level):
+    assert b.budget_status({"limit": 150, "actual": actual, "forecast": forecast})[0] == level
+
+
+def test_daily_summary_reports_yesterday_by_environment():
     ds = b.load_dataset(TODAY, None)
-    wb = openpyxl.load_workbook(io.BytesIO(b.excel_report(ds, b.Filters(year=2026))))
-    assert wb.sheetnames == ["Summary", "Monthly", "By project", "By service", "Daily detail"]
-    summary = {r[0]: r[1] for r in wb["Summary"].iter_rows(min_row=2, values_only=True)}
-    assert "DEMO DATA" in summary["Report"]
-    assert summary["Overall cost (incl. tax)"] == pytest.approx(
-        summary["Net cost (before tax)"] + summary["Tax"], abs=0.02)
+    s = b.daily_summary(ds)
+    assert s.day == date(2026, 12, 13) and s.demo and s.currency == "USD"
+    day = ds.daily[ds.daily["period"] == "2026-12-13"]["amount"].sum()
+    assert s.total == pytest.approx(day)
+    assert sum(s.by_environment.values()) == pytest.approx(day)
+    mtd = ds.daily[(ds.daily["period"] >= "2026-12-01") & (ds.daily["period"] <= "2026-12-13")]["amount"].sum()
+    assert s.mtd == pytest.approx(mtd) and sum(s.mtd_by_environment.values()) == pytest.approx(mtd)
+    assert s.previous is not None and len(s.top_services) == 5
+    assert all(n != b.TAX_SERVICE for n, _ in s.top_services)
+
+
+def test_teams_card_shape():
+    ds = b.load_dataset(TODAY, None)
+    payload = b.teams_card(b.daily_summary(ds), 150, "https://x.streamlit.app")
+    card = payload["attachments"][0]["content"]
+    assert payload["type"] == "message" and card["type"] == "AdaptiveCard"
+    text = str(card)
+    assert "Sunday 13 December 2026" in text and "DEMO DATA" in text
+    assert "Production this month" in text and "Non-Production this month" in text and "of $150.00" in text
+    assert card["actions"][0]["url"] == "https://x.streamlit.app"
+
+
+def test_post_to_teams_requires_https():
+    with pytest.raises(b.BillingError, match="https"):
+        b.post_to_teams("http://example.com/hook", {})
+
+
+def test_post_to_teams_sends_json(monkeypatch):
+    sent = {}
+
+    class Resp:
+        status = 202
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_urlopen(req, timeout):
+        sent["url"], sent["body"], sent["ct"] = req.full_url, req.data, req.get_header("Content-type")
+        return Resp()
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    b.post_to_teams("https://example.webhook.office.com/x", {"a": 1})
+    assert sent["url"].startswith("https://") and sent["body"] == b'{"a": 1}' and sent["ct"] == "application/json"
+
+
+def test_daily_teams_script_dry_run_and_missing_webhook(capsys, monkeypatch):
+    import json
+    import daily_teams_report as script
+    assert script.main(["--demo", "--dry-run"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["attachments"][0]["content"]["type"] == "AdaptiveCard"
+    monkeypatch.delenv("TEAMS_WEBHOOK_URL", raising=False)
+    assert script.main(["--demo"]) == 2
 
 
 # ----------------------------------------------------------------------------- Streamlit app
@@ -229,7 +339,7 @@ def test_app_demo_dashboard_renders():
     assert "Rytail Billing" in text and "DEMO" in text and "Demo data, not real costs" in text
     for label in ("Overall cost", "Net cost", "MoM growth", "Incl. Tax", "Before Tax"):
         assert label in text
-    assert "₹" in text
+    assert "$" in text
     assert [s.label for s in at.selectbox] == ["Project", "Service", "Month", "Year", "Date"]
     assert at.selectbox(key="f_project").options[0] == "All Projects"
 
@@ -257,24 +367,119 @@ def test_app_custom_date_range():
     assert at.date_input(key="f_range") is not None
 
 
-def test_app_password_gate():
+def _auth_app(tmp_path, aws=False) -> tuple[AppTest, "au.AuthStore"]:
+    from costgov import auth as au
+    url = f"sqlite:///{(tmp_path / 'users.db').as_posix()}"
+    store = au.AuthStore(url)
+    if store.user_count() == 0:
+        store.create_user("admin", "admin@example.com", is_admin=True, password="Purple-river-123")
+        store.create_user("viewer", "viewer@example.com", password="Green-mango-456")
     at = AppTest.from_file(APP)
-    at.secrets["app_password"] = "s3cret-pass"
+    at.secrets["app_url"] = "https://rytail.example"
+    at.secrets["auth"] = {"admin_username": "admin", "admin_email": "admin@example.com", "database_url": url}
+    at.secrets["smtp"] = {"host": "smtp.example.com", "username": "u", "password": "SMTP-SECRET-PW",
+                          "from_email": "billing@example.com"}
+    if aws:
+        at.secrets["aws"] = {"access_key_id": "AKIATESTKEY123", "secret_access_key": "SECRETVALUE456"}
+    return at, store
+
+
+def _sign_in(at: AppTest, user: str, pw: str) -> AppTest:
+    at.text_input(key="login_user").input(user)
+    at.text_input(key="login_pw").input(pw)
+    next(bt for bt in at.button if bt.label == "Sign in").click()
+    return _run(at)
+
+
+def test_login_page_blocks_costs_and_signs_in(tmp_path):
+    at, _ = _auth_app(tmp_path)
+    at = _run(at)
+    text = _text(at)
+    assert "Sign in" in text and "Overall cost" not in text
+    at = _sign_in(at, "viewer", "wrong-password-1")
+    assert at.error and "Wrong username or password" in at.error[0].value
+    at = _sign_in(at, "VIEWER@example.com", "Green-mango-456")       # e-mail works, case-insensitive
+    text = _text(at)
+    assert "Overall cost" in text and "Signed in as" in text and "viewer" in text
+    assert "Green-mango-456" not in text and "SMTP-SECRET-PW" not in text
+    assert not any(bt.key == "nav_users" for bt in at.button)          # viewers have no Users page
+    at.button(key="sign_out").click()
     at = _run(at)
     assert "Overall cost" not in _text(at)
-    at.text_input[0].input("wrong")
-    at.button[0].click()
-    at = _run(at)
-    assert at.error and "Wrong password" in at.error[0].value
-    at.text_input[0].input("s3cret-pass")
-    at.button[0].click()
-    at = _run(at)
-    assert "Overall cost" in _text(at)
-    assert "s3cret-pass" not in _text(at)
 
 
-def test_app_live_mode_uses_secrets_and_never_shows_keys(monkeypatch):
+def test_lockout_after_five_failures(tmp_path):
+    at, _ = _auth_app(tmp_path)
+    at = _run(at)
+    for _ in range(5):
+        at = _sign_in(at, "viewer", "nope-nope-1")
+    at = _sign_in(at, "viewer", "Green-mango-456")
+    assert at.error and "Too many attempts" in at.error[0].value
+
+
+def test_forgot_password_emails_link_and_reset_works(tmp_path, monkeypatch):
+    from costgov import auth as au
+    sent = []
+    monkeypatch.setattr(au, "send_email", lambda cfg, to, subject, text, html: sent.append((to, subject, text)))
+    at, store = _auth_app(tmp_path)
+    at = _run(at)
+    at.button(key="to_forgot").click()
+    at = _run(at)
+    at.text_input(key="forgot_login").input("viewer")
+    next(bt for bt in at.button if bt.label == "Send reset link").click()
+    at = _run(at)
+    assert at.success and "If an account matches" in at.success[0].value
+    assert len(sent) == 1 and sent[0][0] == "viewer@example.com" and "reset" in sent[0][1].lower()
+    token = sent[0][2].split("?reset=")[1].split()[0]
+    # unknown accounts get the same answer and no e-mail
+    at.text_input(key="forgot_login").input("nobody")
+    next(bt for bt in at.button if bt.label == "Send reset link").click()
+    at = _run(at)
+    assert at.success and len(sent) == 1
+    # open the link
+    at2, _ = _auth_app(tmp_path)
+    at2.query_params["reset"] = token
+    at2 = _run(at2)
+    assert "Choose a new password" in _text(at2)
+    at2.text_input(key="reset_p1").input("Brand-new-pass-9")
+    at2.text_input(key="reset_p2").input("Brand-new-pass-9")
+    next(bt for bt in at2.button if bt.label == "Save password").click()
+    at2 = _run(at2)
+    assert at2.success and "password is set" in at2.success[0].value
+    assert store.authenticate("viewer", "Brand-new-pass-9").username == "viewer"
+    assert store.check_token(token) is None          # single use
+
+
+def test_admin_users_page_invites_by_email(tmp_path, monkeypatch):
+    from costgov import auth as au
+    sent = []
+    monkeypatch.setattr(au, "send_email", lambda cfg, to, subject, text, html: sent.append((to, subject)))
+    at, store = _auth_app(tmp_path)
+    at = _sign_in(_run(at), "admin", "Purple-river-123")
+    at.button(key="nav_users").click()
+    at = _run(at)
+    assert "Add a user" in _text(at)
+    at.text_input[0].input("newbie")
+    at.text_input[1].input("newbie@example.com")
+    next(bt for bt in at.button if bt.label == "Send invitation").click()
+    at = _run(at)
+    assert at.success and sent == [("newbie@example.com", "Rytail Billing: set your password")]
+    assert store.get_user("newbie") is not None and not store.get_user("newbie").has_password
+
+
+def test_aws_without_auth_is_refused():
+    at = AppTest.from_file(APP)
+    at.secrets["aws"] = {"access_key_id": "AKIATESTKEY123", "secret_access_key": "SECRETVALUE456"}
+    at = _run(at)
+    assert at.error and "[auth]" in at.error[0].value and "Overall cost" not in _text(at)
+
+
+def test_app_live_mode_uses_secrets_and_never_shows_keys(monkeypatch, tmp_path):
     clients = []
+
+    class Sts:
+        def get_caller_identity(self):
+            return {"Account": "123456789012"}
 
     def fake_client(service, *keys):
         clients.append((service, keys))
@@ -283,23 +488,77 @@ def test_app_live_mode_uses_secrets_and_never_shows_keys(monkeypatch):
                 def get_paginator(self, _):
                     raise RuntimeError("denied")
             return Denied()
-        return FakeCE()
+        return {"ce": lambda: FakeCE(unit="USD"), "sts": Sts, "budgets": FakeBudgets}[service]()
 
     monkeypatch.setattr(b, "make_client", fake_client)
-    at = AppTest.from_file(APP)
-    at.secrets["aws"] = {"access_key_id": "AKIATESTKEY123", "secret_access_key": "SECRETVALUE456"}
-    at = _run(at)
+    at, _ = _auth_app(tmp_path, aws=True)
+    at = _sign_in(_run(at), "admin", "Purple-river-123")
     text = _text(at)
     assert "LIVE" in text and "Demo data" not in text
-    assert {c[0] for c in clients} == {"ce", "organizations"}
+    assert {c[0] for c in clients} == {"ce", "organizations", "sts", "budgets"}
     assert clients[0][1][:2] == ("AKIATESTKEY123", "SECRETVALUE456")
     assert "AKIATESTKEY123" not in text and "SECRETVALUE456" not in text
+    assert "Production" in text and "of $150.00" in text                 # budget cards
+    assert at.error and "Production" in at.error[0].value               # over-budget alert banner
 
 
-def test_app_live_error_is_readable(monkeypatch):
+def test_app_live_error_is_readable(monkeypatch, tmp_path):
     monkeypatch.setattr(b, "make_client", lambda service, *k: FakeCE(error_code="AccessDeniedException"))
-    at = AppTest.from_file(APP)
-    at.secrets["aws"] = {"access_key_id": "AKIATESTKEY123", "secret_access_key": "SECRETVALUE456"}
-    at.secrets["project_names"] = {"111": "Rytail-Prod"}
-    at = _run(at)
+    at, _ = _auth_app(tmp_path, aws=True)
+    at = _sign_in(_run(at), "admin", "Purple-river-123")
     assert at.error and "ce:GetCostAndUsage" in at.error[0].value
+
+
+# ----------------------------------------------------------------------------- no-e-mail setup (no SMTP)
+def _no_email_app(tmp_path) -> AppTest:
+    url = f"sqlite:///{(tmp_path / 'noemail.db').as_posix()}"
+    at = AppTest.from_file(APP)
+    at.secrets["auth"] = {"admin_username": "dhanushya", "admin_email": "boss@example.com",
+                          "admin_password": "Purple-river-123", "database_url": url}
+    return at
+
+
+def test_no_email_admin_signs_in_with_secret_password(tmp_path):
+    at = _run(_no_email_app(tmp_path))
+    assert "temporary password your administrator gave you" in _text(at)
+    at = _sign_in(at, "dhanushya", "Purple-river-123")
+    assert "Overall cost" in _text(at) and "Purple-river-123" not in _text(at)
+
+
+def test_no_email_forgot_password_says_ask_admin(tmp_path):
+    at = _run(_no_email_app(tmp_path))
+    at.button(key="to_forgot").click()
+    at = _run(at)
+    assert at.info and "Ask your administrator" in at.info[0].value
+    assert not any(bt.label == "Send reset link" for bt in at.button)
+
+
+def test_no_email_admin_creates_user_and_resets_password(tmp_path):
+    from costgov import auth as au
+    at = _sign_in(_run(_no_email_app(tmp_path)), "dhanushya", "Purple-river-123")
+    at.button(key="nav_users").click()
+    at = _run(at)
+    at.text_input[0].input("sivaram")
+    at.text_input[1].input("sivaram@example.com")
+    at.text_input[2].input("Temp-pass-4567")
+    next(bt for bt in at.button if bt.label == "Create user").click()
+    at = _run(at)
+    assert at.success and "Created sivaram" in at.success[0].value
+    store = au.AuthStore(f"sqlite:///{(tmp_path / 'noemail.db').as_posix()}")
+    assert store.authenticate("sivaram", "Temp-pass-4567").username == "sivaram"
+    at.selectbox(key="reset_target").select("sivaram")
+    pw_inputs = [ti for ti in at.text_input if ti.label == "New temporary password"]
+    pw_inputs[0].input("Other-temp-8910")
+    next(bt for bt in at.button if bt.label == "Set password").click()
+    at = _run(at)
+    assert any("New temporary password set" in s.value for s in at.success)
+    assert store.authenticate("sivaram", "Other-temp-8910").username == "sivaram"
+
+
+def test_ensure_admin_password_does_not_overwrite_a_changed_password(tmp_path):
+    from costgov import auth as au
+    s = au.AuthStore(f"sqlite:///{(tmp_path / 'a.db').as_posix()}")
+    assert s.ensure_admin("boss", "boss@example.com", "First-pass-123")
+    s.change_password("boss", "First-pass-123", "Changed-pass-456")
+    assert s.ensure_admin("boss", "boss@example.com", "First-pass-123") is False
+    assert s.authenticate("boss", "Changed-pass-456").username == "boss"

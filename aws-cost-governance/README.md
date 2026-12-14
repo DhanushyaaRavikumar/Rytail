@@ -63,34 +63,68 @@ each one splits the same spend a different way.
 
 ## 0b. Rytail billing dashboard (Streamlit, `billing_app.py`)
 
-A separate, simpler billing view: **Overall cost (incl. tax)**, **Net cost (before tax)**, **MoM growth**, monthly
-trend, **Project Cost Breakdown** (one project = one AWS account; click a bar to see its services), plus *Monthly
-Trends*, *Daily Cost* and *Cost by Service* pages, filters (Project, Service, Month, Year, Date) and **Export Report**
-(Excel). Amounts use the currency AWS returns (INR for AWS India) with Indian digit grouping (₹8,33,670.62).
+A separate, simpler billing view for Streamlit Community Cloud: **Overall cost (incl. tax)**, **Net cost (before
+tax)**, **MoM growth**, monthly trend, **Project Cost Breakdown** (one project = one AWS account; click a bar to see
+its services), **AWS Budgets status** (Production / Non-Production), plus *Monthly Trends*, *Daily Cost* and *Cost by
+Service* pages and filters (Project, Service, Month, Year, Date). Amounts are in USD, as AWS bills them.
 
-It is built for **Streamlit Community Cloud**: it has no local database and reads Cost Explorer live, cached for
-6 hours for all viewers (Cost Explorer itself refreshes about once a day). One refresh is roughly 2–15
-`GetCostAndUsage` pages at $0.01 each. Tax = the Cost Explorer service "Tax"; credits and refunds are excluded.
-The current month is month to date, so MoM growth compares the last two **complete** months.
+It reads Cost Explorer live (no local database for costs), cached for 6 hours for all viewers. Tax = the Cost
+Explorer service "Tax"; credits and refunds are excluded. MoM growth compares the last two **complete** months.
 
-**Run locally (demo data unless secrets exist):**
-```powershell
-.\run_billing.bat            # http://localhost:8503
-```
+**Run locally (demo data and no login when there is no `.streamlit/secrets.toml`):** `.\run_billing.bat`
+(http://localhost:8503).
 
-**Deploy to Streamlit Community Cloud:**
-1. Put this project in a **private** GitHub repository. `config.json`, `data/`, `.streamlit/secrets.toml` and
-   `web/node_modules` are git-ignored; never commit AWS keys.
-2. <https://share.streamlit.io> → *Create app* → pick the repo, branch, **Main file path `billing_app.py`**,
-   Advanced settings → Python 3.12.
-3. Advanced settings → **Secrets**: paste `.streamlit/secrets.toml.example` with real values (`[aws]` access key of a
-   read-only IAM user in the **management** account; it needs `ce:GetCostAndUsage`, optionally
-   `organizations:ListAccounts` for project names, both already in `iam_policy.json`). Set `app_password`.
-4. App → *Share* → keep it **private** and invite only the people who should see costs.
-5. Without the `[aws]` block the app shows demo data with the banner "Demo data, not real costs".
+### Login (username + password)
+* Users are stored in a hosted **Postgres** database (`[auth] database_url`). Streamlit Cloud deletes local files on
+  restart, so a free hosted database is required: create a project on <https://neon.tech> (free, not paused for
+  inactivity), copy its connection string and paste it as `database_url`.
+* **Without an e-mail server (no `[smtp]`):** set `[auth] admin_password`; the admin signs in with it straight away.
+  On **Users** the admin creates people with a temporary password (and can reset it); everyone changes it under
+  **My account**. *Forgot password* then says "ask your administrator". `admin_password` is used only while the admin
+  has no password yet, so changing it later in the app is kept.
+* **With `[smtp]` and `app_url`:** the admin can be created **without a password** and uses **Forgot password**;
+  new users get an invitation e-mail instead of a temporary password.
+* Admins add people on the **Users** page; each new user gets an e-mail link (valid 48 h) to set their own password.
+  Everyone can change their password on **My account**.
+* **Forgot password** e-mails a one-time link (valid 30 minutes) to the address on the account. The page answers the
+  same whether or not the account exists. 5 wrong passwords lock the account for 15 minutes.
+* Passwords are stored only as salted scrypt hashes. The e-mails are sent through `[smtp]` (Gmail / Google Workspace
+  needs an *App Password*; Microsoft 365 needs SMTP AUTH enabled for the mailbox). `app_url` must be the app's address.
+* Refreshing the browser tab signs you out (Streamlit keeps the login per browser session).
+* If `[aws]` is set but `[auth]` is not, the app refuses to show costs.
 
-Keys are read only from Streamlit secrets and are never displayed; AWS error messages are replaced with plain
-explanations. Rotate the access key every 90 days (update the secret).
+### $150 alerts per environment (AWS Budgets)
+AWS sends these e-mails itself, 24/7, even when nobody has the dashboard open. In the **management** account:
+1. Billing and Cost Management → **Budgets** → **Create budget** → *Customize (advanced)* → **Cost budget** → Next.
+2. Name `Production`; Period **Monthly**; **Recurring**; **Fixed**; amount **150**.
+3. Budget scope → *Filter specific AWS cost dimensions* → **Linked account** → select the production account(s).
+   (In a single, non-Organizations account, leave the scope as *All AWS services*.)
+4. Alerts: add **Actual 80 %**, **Actual 100 %** and **Forecasted 100 %**, each with the e-mail addresses to notify.
+5. Create. Repeat with name `Non-Production` and the other accounts.
+
+The dashboard reads the budgets (`budgets:ViewBudget`, already in `iam_policy.json`) and shows a card per budget, plus
+a red banner over $150 and an amber banner from 80 %.
+
+### Daily Teams message (every evening)
+`.github/workflows/daily-teams-report.yml` (at the repository root) runs `daily_teams_report.py` at **19:00 IST**
+(13:30 UTC; GitHub may start it a few minutes late). The message shows **yesterday's full-day spend** (today's Cost
+Explorer data is still incomplete in the evening), the change vs the day before, Production / Non-Production for the
+day, month-to-date per environment against $150, and the top 5 services. Costs about $0.01–0.03 a day.
+
+1. Teams → the channel → **⋯ → Workflows** → template **"Post to a channel when a webhook request is received"** →
+   choose team and channel → **Add workflow** → copy the URL.
+2. GitHub repo → **Settings → Secrets and variables → Actions → New repository secret**:
+   `TEAMS_WEBHOOK_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (the same read-only key).
+3. Optional, on the **Variables** tab: `PRODUCTION_ACCOUNT_IDS` (comma-separated; otherwise accounts named *prod* are
+   Production), `BUDGET_LIMIT` (default 150), `APP_URL` (adds an "Open dashboard" button).
+4. **Actions → Daily Teams cost report → Run workflow** to test now.
+
+Test the message without AWS or Teams: `.\venv\Scripts\python.exe daily_teams_report.py --demo --dry-run`.
+
+### Deploy / secrets
+Main file path on Streamlit Cloud: `aws-cost-governance/billing_app.py`. Paste `.streamlit/secrets.toml.example`
+with real values into the app's **Settings → Secrets** (`app_url`, `[auth]`, `[smtp]`, `[aws]`). Never commit real
+values; `.streamlit/secrets.toml` is git-ignored.
 
 ## 1. Read this first: AWS data limits (the dashboard shows them too)
 
