@@ -579,3 +579,15 @@ def test_admin_without_email_signs_in_with_username_only(tmp_path):
     next(bt for bt in at.button if bt.label == "Create user").click()
     at = _run(at)
     assert at.success and "Created sivaram" in at.success[0].value
+
+
+def test_users_listed_in_secrets_are_created_every_start(tmp_path):
+    url = f"sqlite:///{(tmp_path / 'secretusers.db').as_posix()}"
+    at = AppTest.from_file(APP)
+    at.secrets["auth"] = {"admin_username": "Admin", "admin_password": "Purple-river-123", "database_url": url,
+                          "users": {"sivaram": "Green-mango-456", "bad name!": "Green-mango-789"}}
+    at = _run(at)
+    assert at.warning and "bad name!" in at.warning[0].value and "Green-mango-789" not in at.warning[0].value
+    at = _sign_in(at, "sivaram", "Green-mango-456")
+    assert "Overall cost" in _text(at)
+    assert not any(bt.key == "nav_users" for bt in at.button)       # listed users are viewers

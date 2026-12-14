@@ -265,6 +265,11 @@ def require_login(secrets: dict) -> tuple[au.User | None, au.AuthStore | None]:
         store = get_store(url)
         store.ensure_admin(str(cfg.get("admin_username", "")), str(cfg.get("admin_email") or "") or None,
                            str(cfg.get("admin_password") or "") or None)
+        for name, pw in dict(cfg.get("users") or {}).items():       # [auth.users] name = "password"
+            try:
+                store.ensure_user(str(name), str(pw))
+            except au.AuthError as exc:
+                st.warning(f"User '{name}' in secrets was skipped: {exc}")
     except au.AuthError as exc:
         st.error(f"Admin account in secrets is invalid: {exc}")
         st.stop()
@@ -700,8 +705,9 @@ def page_account(user: au.User, store: au.AuthStore) -> None:
 def page_users(user: au.User, store: au.AuthStore, secrets: dict) -> None:
     _, _, persistent = auth_settings(secrets)
     if not persistent:
-        st.warning("[auth] database_url is not set: accounts are kept in a local file. Streamlit Cloud deletes it on "
-                   "every restart, so add a hosted database (README section 0c).", icon=":material/warning:")
+        st.warning("Users are stored locally. Streamlit Cloud clears local files when it restarts the app, so people "
+                   "added on this page (and password changes) are lost then. To keep someone permanently, add them "
+                   "in the app's Secrets under [auth.users] as  name = \"password\".", icon=":material/warning:")
     people = store.list_users()
     with st.container(border=True):
         card_header("Users", f"{len(people)} account{'s' if len(people) != 1 else ''}")

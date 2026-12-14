@@ -188,6 +188,14 @@ class AuthStore:
             return True
         return False
 
+    def ensure_user(self, username: str, password: str, is_admin: bool = False) -> bool:
+        """Create a user listed in secrets if missing (keeps users across restarts without a database).
+        An existing user is left as is."""
+        if self.get_user(username) is not None:
+            return False
+        self.create_user(username, None, is_admin=is_admin, password=password)
+        return True
+
     # -- login
     def authenticate(self, login: str, password: str, now: float | None = None) -> User:
         now = now or time.time()
