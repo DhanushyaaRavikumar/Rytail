@@ -1,0 +1,95 @@
+{
+  "mode": "demo",
+  "aws": {
+    "profile": "costgov",
+    "region": "us-east-1",
+    "metric": "UnblendedCost",
+    "use_organizations": true,
+    "backfill_days": 90,
+    "refresh_days": 3,
+    "resource_services_top_n": 25,
+    "resource_min_service_cost": 1.0,
+    "resource_refresh_hours": 24,
+    "include_credits_refunds": false,
+    "request_pause_seconds": 0.3
+  },
+  "classification": {
+    "default_environment": "Non-Production",
+    "production_keywords": [
+      "prod",
+      "prd",
+      "production",
+      "live"
+    ],
+    "account_overrides": {}
+  },
+  "governance": {
+    "tag_keys": [],
+    "environment_tag_key": "env",
+    "environment_tag_values": {
+      "Production": [
+        "prod",
+        "production",
+        "prd",
+        "live"
+      ],
+      "Non-Production": [
+        "dev",
+        "development",
+        "test",
+        "testing",
+        "qa",
+        "staging",
+        "stage",
+        "stg",
+        "uat",
+        "sandbox",
+        "nonprod",
+        "non-prod",
+        "non-production",
+        "preprod",
+        "pre-prod",
+        "demo"
+      ]
+    },
+    "tag_coverage_min_pct": 80,
+    "max_cost_categories": 10,
+    "use_aws_budgets": true
+  },
+  "budgets": {
+    "organization_monthly": 0,
+    "environment_monthly": {},
+    "account_monthly": {},
+    "warn_pct": 80,
+    "critical_pct": 100
+  },
+  "thresholds": {
+    "baseline_days": 14,
+    "min_history_days": 7,
+    "z_score": 3.0,
+    "service_pct_increase": 30,
+    "service_min_abs_usd": 25,
+    "resource_pct_increase": 50,
+    "resource_min_abs_usd": 10,
+    "org_daily_pct_increase": 15,
+    "org_daily_min_abs_usd": 100,
+    "critical_multiplier": 3,
+    "ignore_today_partial": true,
+    "max_alerts_per_email": 25
+  },
+  "email": {
+    "enabled": false,
+    "smtp_host": "",
+    "smtp_port": 587,
+    "security": "starttls",
+    "username": "",
+    "password": "",
+    "from_addr": "",
+    "recipients_6h": [],
+    "recipients_12h": [],
+    "send_6h_only_if_new_alerts": true,
+    "attach_excel_12h": true,
+    "subject_prefix": "[AWS Cost Governance]",
+    "dashboard_url": "http://localhost:8501"
+  }
+}

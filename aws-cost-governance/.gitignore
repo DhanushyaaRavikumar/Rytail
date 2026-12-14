@@ -1,0 +1,20 @@
+config.json
+data/*.db
+data/*.db-*
+data/*.lock
+logs/*.log*
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# web front end
+web/node_modules/
+web/dist/
+web/e2e/.tmp/
+web/test-results/
+web/playwright-report/
+*.tsbuildinfo
+
+# Streamlit secrets (AWS keys, app password)
+.streamlit/secrets.toml

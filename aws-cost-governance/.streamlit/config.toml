@@ -1,0 +1,17 @@
+[theme]
+base = "light"
+primaryColor = "#6d28d9"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f5f3fb"
+textColor = "#1f2937"
+
+# Address and port are passed on the command line by the .bat files (localhost only).
+# Streamlit Community Cloud sets its own server address, so none is fixed here.
+[server]
+headless = true
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false
