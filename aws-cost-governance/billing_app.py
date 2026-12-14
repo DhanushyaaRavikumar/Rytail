@@ -141,8 +141,20 @@ def _secrets() -> dict:
 
 # ----------------------------------------------------------------------------- login
 @st.cache_resource(show_spinner=False)
-def get_store(url: str) -> au.AuthStore:
+def _cached_store(url: str, code_version: float) -> au.AuthStore:
     return au.AuthStore(url)
+
+
+def get_store(url: str) -> au.AuthStore:
+    """One store per database; rebuilt (with a freshly imported auth module) after a code update."""
+    import importlib
+    version = Path(au.__file__).stat().st_mtime
+    store = _cached_store(url, version)
+    if not hasattr(store, "ensure_user"):          # object from an older code version still in memory
+        importlib.reload(au)
+        _cached_store.clear()
+        store = _cached_store(url, Path(au.__file__).stat().st_mtime)
+    return store
 
 
 def auth_settings(secrets: dict) -> tuple[dict, str, bool]:
