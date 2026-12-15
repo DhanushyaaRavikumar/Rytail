@@ -6,12 +6,14 @@ name: Daily Teams cost report
 
 on:
   schedule:
-    # The on-time 09:00 IST start comes from AWS EventBridge Scheduler
-    # (aws-cost-governance/infra/teams-report-scheduler.yaml), which presses "Run workflow".
-    # These GitHub schedules are only safety nets; each posts only if nothing was posted today.
-    - cron: "30 3 * * *"      # 03:30 UTC = 09:00 IST. GitHub may start it late or skip it.
-    - cron: "30 14 * * *"     # 14:30 UTC = 20:00 IST evening backup.
-  workflow_dispatch: {}        # "Run workflow" button / EventBridge trigger (always posts)
+    # GitHub may start a schedule late or skip it, so there are several tries.
+    # Each one posts only if no report was posted yet today; the rest do nothing.
+    - cron: "30 3 * * *"      # 09:00 IST  main time
+    - cron: "40 3 * * *"      # 09:10 IST  retry
+    - cron: "50 3 * * *"      # 09:20 IST  retry
+    - cron: "10 4 * * *"      # 09:40 IST  retry
+    - cron: "30 14 * * *"     # 20:00 IST  evening backup
+  workflow_dispatch: {}        # "Run workflow" button for a manual test (always posts)
 
 permissions:
   contents: read
