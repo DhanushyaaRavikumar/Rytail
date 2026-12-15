@@ -1,4 +1,4 @@
-# Posts yesterday's Rytail AWS spend to Microsoft Teams every evening.
+# Posts yesterday's Rytail AWS spend to Microsoft Teams every morning (09:00 IST, backup 20:00 IST).
 # Secrets (GitHub repo -> Settings -> Secrets and variables -> Actions):
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, TEAMS_WEBHOOK_URL
 # Optional variables (same page, "Variables" tab): PRODUCTION_ACCOUNT_IDS, BUDGET_LIMIT, APP_URL
@@ -6,15 +6,15 @@ name: Daily Teams cost report
 
 on:
   schedule:
-    - cron: "30 13 * * *"     # 13:30 UTC = 19:00 IST. GitHub may start it late or skip it.
-    - cron: "30 14 * * *"     # 14:30 UTC = 20:00 IST backup: posts only if 19:00 didn't.
+    - cron: "30 3 * * *"      # 03:30 UTC = 09:00 IST. GitHub may start it late or skip it.
+    - cron: "30 14 * * *"     # 14:30 UTC = 20:00 IST backup: posts only if 09:00 didn't.
   workflow_dispatch: {}        # "Run workflow" button for a manual test (always posts)
 
 permissions:
   contents: read
   actions: read                # to see whether today's report was already posted
 
-# Never run two reports at once: a late 19:00 run and the 20:00 backup queue one after the other,
+# Never run two reports at once: a late 09:00 run and the 20:00 backup queue one after the other,
 # and the second one sees the first succeeded and skips.
 concurrency:
   group: daily-teams-report
@@ -35,7 +35,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          since="$(date -u +%Y-%m-%d)T13:00:00Z"
+          since="$(date -u +%Y-%m-%d)T03:00:00Z"   # 08:30 IST today
           n=$(gh api "repos/${{ github.repository }}/actions/workflows/daily-teams-report.yml/runs?status=success&created=>=$since" --jq '.total_count')
           echo "Successful runs since $since: $n"
           if [ "$n" -gt 0 ]; then
